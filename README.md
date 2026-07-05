@@ -1,3 +1,4 @@
+<img width="1456" height="720" alt="gemini_generated_image_4f0sms4f0sms4f0s_optimized" src="https://github.com/user-attachments/assets/28ca510d-0761-4e7c-b60f-ce4dc97f7fd7" />
 # DoH Setup Final - Advanced DNS over HTTPS Script
 
 ## Overview
