@@ -1,129 +1,249 @@
-<img width="1456" height="720" alt="gemini_generated_image_4f0sms4f0sms4f0s_optimized" src="https://github.com/user-attachments/assets/28ca510d-0761-4e7c-b60f-ce4dc97f7fd7" />
-# DoH Setup Final - Advanced DNS over HTTPS Script
+# DoH setup + watchdog for MikroTik RouterOS 7
 
-## Overview
+The script configures DNS over HTTPS with certificate verification on the router and installs a watchdog mechanism that monitors the availability of the DoH server and, in case of a problem, switches to a backup or falls back to plain DNS.
 
-`doh_setup_final.rsc` is an automated MikroTik RouterOS script that sets up secure DNS over HTTPS (DoH) with a production-grade watchdog and automatic certificate validation.
+File: `doh_setup_v2.rsc`
 
-### Key Features
+---
 
-- **Automatic old configuration cleanup** - removes previous DoH settings
-- **Automatic CA certificate download and import** - from two sources (curl.se with GitHub fallback)
-- **Google DoH setup** - primary DNS server with certificate validation
-- **Production watchdog script** - continuous DoH availability monitoring
-- **Execution overlap protection** - prevents multiple watchdog instances from running simultaneously
-- **NTP synchronization check** - warning when time is incorrect (critical for TLS)
-- **Fallback mechanism** - switches between Google DoH and Cloudflare
-- **Automatic recovery** - reactivates DoH when connectivity is restored
+## What the script does
 
-## Installation
+1. Removes the old installation (`check-doh`, `schedule-check-doh`), so it can be run repeatedly.
+2. Detects whether RouterOS supports a built-in trust store. If it does, no certificates are downloaded or imported. If not, it downloads a CA bundle as a fallback.
+3. Adds static DNS records for `dns.google` (8.8.8.8, 8.8.4.4) — a bootstrap so that the DoH hostname can be resolved locally.
+4. Sets `servers`, `allow-remote-requests=yes` and `verify-doh-cert=yes`. **It deliberately does not set `use-doh-server`.**
+5. Creates the `check-doh` script and a scheduler that runs it every 5 minutes and at router startup.
+6. Runs the script once — only that run enables DoH, and only if the test passes.
 
-### On MikroTik RouterOS
+Points 4 and 6 are the main safety net: if anything fails, the router still resolves through plain DNS servers. DoH is enabled only when it is demonstrably working, including certificate validation.
 
-1. Connect via WinBox / SSH
-2. Create a new script (`File > New > Script`)
-3. Copy the contents of `doh_setup_final.rsc`
-4. Run the script (Press the green play button)
-
-### Alternatively via CLI
-
-```bash
-/rsc file import file-name=doh_setup_final.rsc
-```
-
-## Script Structure
-
-### 1. Old Configuration Cleanup
-Removes previous scheduler and watchdog scripts for a clean installation.
-
-### 2. CA Certificate Download
-The script downloads CA certificates from two sources:
-
-| Source | URL |
-|--------|-----|
-| Primary | https://curl.se/ca/cacert.pem |
-| Fallback | https://raw.githubusercontent.com/bagder/ca-bundle/master/ca-bundle.crt |
-
-Certificates are automatically imported to the system and the temporary file is deleted.
-
-### 3. DNS Configuration
-- **Servers:** `8.8.8.8, 8.8.4.4` (Google DNS)
-- **DoH Server:** `https://dns.google/dns-query`
-- **Validation:** enabled (`verify-doh-cert=yes`)
-
-### 4. Watchdog Script (`check-doh`)
-Runs periodically and performs the following checks:
-
-| Check | Description |
-|-------|-------------|
-| Zombie processes | Protection against parallel execution of multiple instances |
-| NTP status | Warning when time is not synchronized |
-| Google DoH availability | Primary connectivity test |
-| Cloudflare fallback | Backup test if Google fails |
-| DoH switching | Automatic DoH activation/deactivation |
-
-### 5. Scheduler (`schedule-check-doh`)
-- **Interval:** 5 minutes
-- **Start:** at boot (`startup`)
-
-### 6. Logging
-All important events are logged to the system log with descriptive messages.
-
-## Configuration
-
-### Changing the DoH Server
-
-Edit the line in the watchdog script:
-```
-/ip dns set use-doh-server="https://dns.google/dns-query" verify-doh-cert=yes
-```
-
-### Telegram Notifications
-
-Uncomment and configure in the watchdog script:
-```bash
-/tool fetch url="https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<ID>&text=MikroTik_DoH_Outage" output=none
-```
-
-## Monitoring
-
-Check current status:
-```bash
-/ip dns print
-/system scheduler print
-/system script job print
-```
-
-View logs:
-```bash
-/log print where message~"DoH"
-```
-
-## Removal
-
-To remove the entire configuration:
-```bash
-/system scheduler remove [find name="schedule-check-doh"]
-/system script remove [find name="check-doh"]
-/ip dns set servers="" use-doh-server="" verify-doh-cert=no
-```
+---
 
 ## Requirements
 
-- **RouterOS v6.45+** (for DoH support)
-- **Internet connection** for downloading CA certificates
-- **NTP client** recommended for proper certificate validation
+| Item | Note |
+|---|---|
+| RouterOS | 7.x (DoH has existed since 6.47, the script is written for 7) |
+| RouterOS 7.16+ | recommended — it has a built-in trust store, so the CA import is not needed |
+| Synchronized time | The NTP client must be running, otherwise certificate validation fails |
+| User permissions | `read`, `write`, `test`, `policy` (to install the script and the scheduler) |
+
+---
+
+## Installation
+
+Upload the file to the router (Winbox → Files, or scp/sftp) and run:
+
+```
+/import file-name=doh_setup_v2.rsc
+```
+
+Follow the progress in the log:
+
+```
+/log print where message~"DoH-Setup"
+```
+
+Verify the result:
+
+```
+/ip dns print
+/system scheduler print
+```
+
+After a successful installation, `use-doh-server` holds the value `https://dns.google/dns-query`. If it is empty, the watchdog test did not pass — see the Troubleshooting section.
+
+---
+
+## Configuration
+
+### Changing the DoH provider
+
+The values live in **two places**:
+
+**a) Section `0) INSTALLER CONFIGURATION`** in the `.rsc` file — hostname and IP addresses for the static DNS records:
+
+```
+:local iDohHost   "dns.google"
+:local iDohIp1    [:toip "8.8.8.8"]
+:local iDohIp2    [:toip "8.8.4.4"]
+```
+
+**b) Section `CONFIGURATION`** inside the `check-doh` script (`/system script edit check-doh source`):
+
+```
+:local dnsQuery   "AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB"
+:local dohPrimary "https://dns.google/dns-query"
+:local dohBackup  "https://1.1.1.1/dns-query"
+```
+
+The test URLs are assembled automatically as `<endpoint>?dns=<dnsQuery>`. `dnsQuery` is a DNS query per RFC 8484 encoded in base64url — an A record for `www.example.com`, class IN, 33 bytes. Every DoH server accepts this format, so you do not need to change it when switching providers.
+
+The simplest way to make a change: edit the `.rsc` file and run `/import` again — the old installation removes itself.
+
+### Provider compatibility
+
+According to MikroTik's documentation, Cloudflare, Google, NextDNS and OpenDNS work. Mullvad, Yandex, UncensoredDNS and Quad9 are listed as incompatible.
+
+The backup server is deliberately `https://1.1.1.1/dns-query` — it is specified by IP, so it needs no DNS resolution and works even when resolving is completely broken. If you replace it with a hostname variant, **add a static DNS record for it**.
+
+### Other watchdog parameters
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `failLimit` | `3` | How many consecutive failures disable DoH (3 × 5 min = 15 min) |
+| `pingTarget` | `8.8.8.8` | Target for verifying that the internet works at all |
+
+You change the check interval on the scheduler:
+
+```
+/system scheduler set schedule-check-doh interval=2m
+```
+
+---
+
+## How the watchdog decides
+
+On every run it goes through the following sequence and stops without touching the configuration at the first condition that is met:
+
+1. **Is another instance already running?** → stop (concurrency protection)
+2. **Uptime < 3 min?** → stop (WAN, DHCP and NTP may not be ready yet)
+3. **NTP not synchronized?** → stop (without the correct time the certificate cannot be validated)
+
+Only then does it test the DoH endpoints themselves and decide:
+
+| State | Action |
+|---|---|
+| Primary DoH responds | sets the primary, flushes the cache, resets the counter |
+| Primary no, backup yes | switches to the backup, flushes the cache, resets the counter |
+| Neither | verifies with a ping whether the internet is up |
+| ↳ internet is up | increments the counter; after `failLimit` failures it disables DoH and flushes the cache |
+| ↳ internet is down | leaves the configuration alone (it is not a DoH problem) |
+
+The ping is only performed in the last branch. During normal operation it therefore never runs at all, and the watchdog generates just one HTTPS request every 5 minutes.
+
+The test targets the `/dns-query` endpoint directly, sends a wire-format query with the `Accept:application/dns-message` header and validates the certificate via `check-certificate=yes-without-crl` — that is, over the same chain that `verify-doh-cert=yes` requires. When the test passes, it is certain that enabling DoH will not break DNS.
+
+The counter is the global variable `dohFailCount`; after a reboot it starts from zero. You can read its current value via `/system script environment print`.
+
+---
+
+## Firewall — read this
+
+The script sets `allow-remote-requests=yes`, which opens port 53 on **all** interfaces. Without a firewall you turn the router into an open resolver that can be abused for DNS amplification attacks.
+
+The file contains ready-made rules; just uncomment them and adjust the interface list name:
+
+```
+/ip firewall filter add chain=input in-interface-list=WAN protocol=udp dst-port=53 action=drop comment="drop DNS from WAN"
+/ip firewall filter add chain=input in-interface-list=WAN protocol=tcp dst-port=53 action=drop comment="drop DNS from WAN"
+```
+
+If you already have a general `drop all not from LAN` at the end of the input chain, you are fine. Verify:
+
+```
+/ip firewall filter print chain=input
+```
+
+---
+
+## Logging
+
+All messages carry the prefix `DoH-Setup` (installation) or `DoH-Watchdog` (runtime).
+
+```
+/log print where message~"DoH-"
+/log print follow where message~"DoH-Watchdog"
+```
+
+| Level | When |
+|---|---|
+| `info` | ordinary state transitions, activation of the primary DoH |
+| `warning` | switching to the backup, unsynchronized time, internet outage, failure counting |
+| `error` | DoH disabled after the limit is exhausted, CA import failure |
+
+---
 
 ## Troubleshooting
 
-| Issue | Description | Solution |
-|-------|-------------|----------|
-| Certificate download failed | Unable to fetch CA certificates | Check internet connection |
-| Time not synchronized | NTP time sync issue | Configure NTP server |
-| DoH servers unreachable | Network connectivity problem | Fallback to classic DNS automatic |
-| Watchdog concurrent execution | Multiple watchdog instances detected | Automatically resolved |
+**`use-doh-server` is empty after installation**
 
-## Version 
+The watchdog test did not pass. Run it manually and watch the log:
 
-- **Current version:** 3.0 (Ultimate)
-- **Last updated:** 2026-07-05
+```
+/system script run check-doh
+/log print where message~"DoH-Watchdog"
+```
+
+The most common causes: unsynchronized time, a missing trusted CA, or a blocked outgoing port 443.
+
+**A manual fetch returns `Fetch failed with status 400`**
+
+The endpoint received the request but rejected it as invalid. Typically the JSON parameter `?name=` is being sent to `/dns-query`, which expects the wire format `?dns=`. Google has its JSON API at `/resolve`, Cloudflare at `/dns-query` with the `Accept:application/dns-json` header. The script uses the wire format precisely because it works the same way with both.
+
+Narrowing down where the problem is:
+
+```
+# the full test including the endpoint
+/tool fetch url="https://dns.google/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB" check-certificate=yes-without-crl output=none
+
+# TLS and the certificate only
+/tool fetch url="https://dns.google" check-certificate=yes-without-crl output=none
+```
+
+If the second one passes and the first does not, the certificates are fine and the problem is in the URL or on the provider's side.
+
+**"certificate verification failed" in the log, or the test keeps failing**
+
+Check the time and the trust store:
+
+```
+/system ntp client print
+/certificate settings print
+```
+
+`builtin-trust-store` must contain `dns` (the `default` value includes it). On older ROS, check that the import went through:
+
+```
+/certificate print where name~"^cacert"
+```
+
+**DoH keeps cycling on and off**
+
+Increase `failLimit` or lengthen the scheduler interval. If the problem persists, the provider is unstable — try a different one.
+
+**I want to disable DoH temporarily**
+
+```
+/system scheduler disable schedule-check-doh
+/ip dns set use-doh-server=""
+/ip dns cache flush
+```
+
+**Complete uninstallation**
+
+```
+/system scheduler remove [find where name="schedule-check-doh"]
+/system script remove [find where name="check-doh"]
+/ip dns set use-doh-server="" verify-doh-cert=no
+/ip dns static remove [find where comment="DoH bootstrap"]
+/ip dns cache flush
+```
+
+---
+
+## Implementation notes
+
+- The file is entirely in ASCII without diacritics. This avoids encoding problems both during `/import` and in the log.
+- `[...]` is **not expanded** inside quotes in RouterOS. All log lines therefore use concatenation: `:log info ("text " . [:tostr [...]])`.
+- The installation is idempotent — a repeated `/import` first cleans up the previous installation and does not create duplicate static records or certificates.
+- Downloading the CA bundle manually via `check-certificate=no` is a bootstrap problem: the trust anchor is downloaded over a channel that nobody verifies. On ROS 7.16+ this branch never runs at all. If you are on an older version and this matters to you, download the bundle on a PC, verify its SHA-256 and upload it to the router manually — then all you need is `/certificate import`.
+- Disabling DoH is a last resort, not a first reaction. The three-tier logic (primary → backup → plain DNS) minimizes the time during which queries are unencrypted.
+
+---
+
+## Links
+
+- [DNS — RouterOS Manual](https://manual.mikrotik.com/docs/network-management/dns)
+- [Certificates — RouterOS Manual](https://manual.mikrotik.com/docs/authentication-authorization-accounting/certificates)
+- [Fetch — RouterOS Documentation](https://help.mikrotik.com/docs/spaces/ROS/pages/8978514/Fetch)
